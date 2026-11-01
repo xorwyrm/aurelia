@@ -6,7 +6,7 @@ Aurelia is a native mobile music client for Jellyfin. It consists of native Andr
 
 ## GitHub identity
 
-- Use the owner's main GitHub account, `skulldogged`, for this repository, with personal `gh` and normal `git`.
+- Use the owner's main GitHub account, `xorwyrm`, for this repository, with personal `gh` and normal `git`.
 - This is a standing project preference. Do not request account approval again for later tasks or releases.
 
 ## Repository map
@@ -14,7 +14,7 @@ Aurelia is a native mobile music client for Jellyfin. It consists of native Andr
 - `apps/mobile/android/` — Kotlin, Jetpack Compose, and Media3 Android app.
 - `apps/mobile/ios/` — SwiftUI and AVFoundation iOS app plus its Swift package.
 - `apps/desktop/` — desktop app: React/TypeScript interface on GPUIX (`ui/`), Rust runtime (`src/`), and the renderer extension (`native/aurelia.rs`).
-- `vendor/gpuix/` — the `bitflippr/gpuix` fork, shared with Slate, pinned to its `aurelia` branch.
+- `vendor/gpuix/` — the `xorwyrm/gpuix` fork, shared with Slate, pinned to its `aurelia` branch.
 - `crates/aurelia-core/` — shared Jellyfin services, models, caching, persistence, and mobile-facing UniFFI exports.
 - `crates/aurelia-lyrics/` — reusable lyrics parsing and models.
 - `crates/uniffi-bindgen/` — thin UniFFI CLI wrapper used by mobile builds.
