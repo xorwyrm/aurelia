@@ -2,9 +2,10 @@
 //!
 //! The runtime does the fetching and the playing. Jellyfin converts each song
 //! to Opus, which arrives whole in a couple of seconds and is kept on the
-//! application's shelf; the next song is fetched while one plays, so the gap
-//! between them is short. The panel is asked where the sound is once a
-//! second, which is what moves the lyrics and starts the next song.
+//! application's shelf. The next song is fetched while one plays and handed to
+//! the runtime, which runs one into the other without a gap (a change to
+//! Cobalt that its installer applies). The panel is asked where the sound is
+//! once a second, which is what moves the lyrics and notices the next song.
 
 mod api;
 
@@ -180,6 +181,12 @@ struct Aurelia {
     player: Option<AudioPlayer>,
     /// The song to play as soon as it is on the shelf.
     starting: bool,
+    /// The song the runtime carries on into by itself when this one ends.
+    queued: Option<String>,
+    /// Where the sound was last seen, and whether it was asked to move: the
+    /// position starting over is how the next song is seen to have begun.
+    last_ms: u32,
+    seeking: bool,
     output: bool,
     kept: VecDeque<String>,
     uploads: VecDeque<(String, ShelfUpload)>,
@@ -226,6 +233,9 @@ impl Default for Aurelia {
             at: 0,
             player: None,
             starting: false,
+            queued: None,
+            last_ms: 0,
+            seeking: false,
             output: false,
             kept: VecDeque::new(),
             uploads: VecDeque::new(),
@@ -608,6 +618,9 @@ impl Aurelia {
         // The last played is the last to be let go of.
         self.kept.retain(|id| *id != song.id);
         self.kept.push_back(song.id.clone());
+        self.queued = None;
+        self.last_ms = 0;
+        self.seeking = false;
         let mut player = AudioPlayer::shelf(shelf_name(&song.id), song.name.clone())
             .metadata(AudioMetadata::new(song.name).author(song.artist))
             .keep_title()
@@ -624,6 +637,7 @@ impl Aurelia {
                 self.play_at(context, self.at + 1);
             }
         } else if self.position() > RESTART_MS || self.at == 0 {
+            self.seeking = self.player.is_some();
             context.device().seek_audio(Duration::ZERO);
         } else {
             self.play_at(context, self.at - 1);
@@ -677,6 +691,62 @@ impl Aurelia {
         }
     }
 
+    /// Hands the runtime the next song, once it is on the shelf, so that one
+    /// runs into the other without a gap.
+    fn queue_next(&mut self, context: &mut Context) {
+        let loaded = self.player.as_ref().is_some_and(|player| {
+            matches!(
+                player.playback(),
+                AudioPlaybackState::Playing | AudioPlaybackState::Paused
+            )
+        });
+        if !loaded {
+            return;
+        }
+        let next = self
+            .queue
+            .get(self.at + 1)
+            .map(|song| song.id.clone())
+            .filter(|id| self.kept.contains(id));
+        if next != self.queued {
+            context
+                .device()
+                .queue_shelf_audio(next.as_deref().map(shelf_name));
+            self.queued = next;
+        }
+    }
+
+    /// The runtime went on to the next song by itself.
+    fn advanced(&mut self, context: &mut Context) {
+        let Some(id) = self.queued.take() else {
+            return;
+        };
+        if let Some(old) = self.song() {
+            let (song, ms) = (old.id.clone(), old.ms);
+            self.want(
+                context,
+                Want::Report {
+                    moment: Moment::Stopped,
+                    song,
+                    ms,
+                    paused: false,
+                },
+            );
+        }
+        self.at += 1;
+        self.lit = None;
+        self.kept.retain(|kept| *kept != id);
+        self.kept.push_back(id);
+        self.report(context, Moment::Started);
+        if *self.place() == Place::Lyrics {
+            self.set_page(0);
+            self.load_lyrics(context);
+        }
+        self.fetch_next(context);
+        self.queue_next(context);
+        self.show(context);
+    }
+
     fn took_song(&mut self, context: &mut Context, song: &Song, bytes: Vec<u8>) {
         self.uploads.push_back((
             song.id.clone(),
@@ -703,6 +773,7 @@ impl Aurelia {
         if let Some((_, next)) = self.uploads.front_mut() {
             next.start(context);
         }
+        self.queue_next(context);
         if self.starting && self.song().is_some_and(|song| song.id == id) {
             if whole {
                 self.start_song(context);
@@ -1419,6 +1490,7 @@ impl Aurelia {
         if self.playing() {
             self.fetch_next(context);
         }
+        self.queue_next(context);
     }
 
     fn open_album(&mut self, context: &mut Context, album: &Entry) {
@@ -1581,6 +1653,7 @@ impl Aurelia {
             self.notice = None;
             self.report(context, Moment::Started);
             self.fetch_next(context);
+            self.queue_next(context);
             self.start_ticking(context);
             if *self.place() == Place::Outputs {
                 self.places.pop();
@@ -1811,6 +1884,12 @@ impl KoboApp for Aurelia {
         request: DeviceRequest,
         result: DeviceResult,
     ) {
+        if matches!(request, DeviceRequest::QueueAudio { .. }) {
+            if matches!(result, DeviceResult::Failed(_) | DeviceResult::Denied(_)) {
+                self.queued = None;
+            }
+            return;
+        }
         let mut connected = false;
         if let DeviceResult::Bluetooth {
             enabled, devices, ..
@@ -1869,6 +1948,13 @@ impl KoboApp for Aurelia {
                 }
                 _ => "The sound stopped. Tap Play to try again.".to_owned(),
             });
+        }
+        let at = self.position();
+        let before = std::mem::replace(&mut self.last_ms, at);
+        if matches!(request, DeviceRequest::SeekAudio { .. }) {
+            self.seeking = false;
+        } else if !self.seeking && self.queued.is_some() && at.saturating_add(2_000) < before {
+            self.advanced(context);
         }
         self.after_audio(context, was, failed);
     }
