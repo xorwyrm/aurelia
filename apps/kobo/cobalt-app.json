@@ -1,0 +1,9 @@
+{
+  "id": "aurelia",
+  "display_name": "Aurelia",
+  "short_label": "Aurelia",
+  "summary": "Play the music on your Jellyfin server through Bluetooth, with lyrics that follow the song.",
+  "version": "0.1.0",
+  "glyph": "note",
+  "capabilities": ["network", "audio", "bluetooth-audio", "bluetooth-control", "keep-awake"]
+}
