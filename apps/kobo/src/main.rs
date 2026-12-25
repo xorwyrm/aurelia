@@ -216,6 +216,8 @@ struct Aurelia {
     ticks: u32,
     quiet: u32,
     front: bool,
+    /// Whether the reader is going to sleep, when nothing new may be asked.
+    suspended: bool,
 }
 
 impl Default for Aurelia {
@@ -266,6 +268,7 @@ impl Default for Aurelia {
             ticks: 0,
             quiet: 0,
             front: true,
+            suspended: false,
         }
     }
 }
@@ -388,7 +391,7 @@ impl Aurelia {
     }
 
     fn pump(&mut self, context: &mut Context) {
-        let Some(account) = self.account.clone() else {
+        let Some(account) = self.account.clone().filter(|_| !self.suspended) else {
             return;
         };
         while self.fetching.len() < MAX_FETCHES {
@@ -833,7 +836,7 @@ impl Aurelia {
             if *self.place() == Place::Now {
                 self.show(context);
             }
-        } else if self.volume_nap.is_none() {
+        } else if self.volume_nap.is_none() && !self.suspended {
             let seconds = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(1);
             self.volume_nap = context.spawn(Task::Sleep { seconds });
         }
@@ -847,7 +850,7 @@ impl Aurelia {
     }
 
     fn schedule_tick(&mut self, context: &mut Context) {
-        if self.tick.is_none() && self.player.is_some() {
+        if self.tick.is_none() && self.player.is_some() && !self.suspended {
             self.tick = context.spawn(Task::Sleep { seconds: 1 });
         }
     }
@@ -855,6 +858,9 @@ impl Aurelia {
     /// Ticks in the background too: the next song starts from here.
     fn ticked(&mut self, context: &mut Context) {
         self.tick = None;
+        if self.suspended {
+            return;
+        }
         // Its own nap may have found no room among the tasks.
         self.volume_fades(context);
         if self.player.is_none() {
@@ -1587,7 +1593,14 @@ impl Aurelia {
         let bytes = match outcome {
             TaskOutcome::Completed(bytes) => Ok(bytes),
             TaskOutcome::Failed(error) => Err(error),
-            TaskOutcome::Cancelled => return,
+            // What this gave up on is no longer wanted. What going to sleep
+            // gave up on still is.
+            TaskOutcome::Cancelled => {
+                if self.suspended && !matches!(want, Want::Report { .. }) {
+                    self.wants.push_front(want);
+                }
+                return;
+            }
         };
         match want {
             Want::Albums | Want::Artists | Want::Playlists => {
@@ -1832,6 +1845,25 @@ impl KoboApp for Aurelia {
 
     fn on_background(&mut self, _context: &mut Context) {
         self.front = false;
+    }
+
+    /// Going to sleep is not going away: the panel is this application's
+    /// again when the reader wakes.
+    fn on_suspend(&mut self, _context: &mut Context) {
+        self.suspended = true;
+    }
+
+    fn on_resume(&mut self, context: &mut Context) {
+        self.suspended = false;
+        // The clocks stopped with everything else and do not report back.
+        self.tick = None;
+        self.volume_nap = None;
+        self.volume_shown = None;
+        context.device().read_bluetooth();
+        context.device().read_audio();
+        self.start_ticking(context);
+        self.pump(context);
+        self.show(context);
     }
 
     fn on_foreground(&mut self, context: &mut Context) {
