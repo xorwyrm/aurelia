@@ -21,7 +21,7 @@ use kobo_sdk::{
 use kobo_ui::TileShape;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const APP: &str = "aurelia";
 /// Server, token and user, written by `sign-in.sh` after a Quick Connect.
@@ -53,14 +53,15 @@ const QUEUE: &str = "queue";
 const OUTPUT: &str = "output";
 const PLAY_NEXT: &str = "menu-play-next";
 const PLAY_LAST: &str = "menu-play-last";
-/// The embedded player's own controls, pressed on its behalf.
-const PLAYER_QUIETER: &str = "audio-volume-down";
-const PLAYER_LOUDER: &str = "audio-volume-up";
+const QUIETER: &str = "quieter";
+const LOUDER: &str = "louder";
+/// The embedded player's own control, pressed on its behalf.
 const PLAYER_OUTPUT: &str = "audio-output";
 
 /// A line is lit a little before it is sung: the panel takes most of this to
 /// draw it.
 const LEAD_MS: u32 = 500;
+const VOLUME_STEP: u8 = 5;
 /// The runtime runs four tasks at once for an application. Two are left for
 /// the clocks this and the embedded player keep.
 const MAX_FETCHES: usize = 2;
@@ -69,8 +70,12 @@ const MAX_TRIES: u32 = 3;
 const KEPT_SONGS: usize = 40;
 const KEPT_PICTURES: usize = 48;
 const BIG_COVER: u32 = 760;
-/// How often the clock on the player moves. Every move is a flicker.
-const CLOCK_MS: u32 = 10_000;
+const COVER_MM: u16 = 60;
+/// How long the volume stays up after it was last changed.
+const VOLUME_SHOWN: Duration = Duration::from_secs(3);
+/// How often the clock on the player moves. The runtime repaints only the
+/// digits and the end of the bar, which is no more than the panel can take.
+const CLOCK_MS: u32 = 1_000;
 const REPORT_SECONDS: u32 = 30;
 /// How many readings may find nothing playing before they stop, so a paused
 /// song lets the reader sleep. Any tap starts them again.
@@ -187,6 +192,14 @@ struct Aurelia {
     /// position starting over is how the next song is seen to have begun.
     last_ms: u32,
     seeking: bool,
+    /// The volume as last asked for, and how many answers to that are still
+    /// to come. Until they have, a reading says what it used to be.
+    volume: u8,
+    volume_asked: u32,
+    /// When the volume was last changed, while it is still on show, and the
+    /// nap at the end of which it is taken down.
+    volume_shown: Option<Instant>,
+    volume_nap: Option<TaskId>,
     output: bool,
     kept: VecDeque<String>,
     uploads: VecDeque<(String, ShelfUpload)>,
@@ -236,6 +249,10 @@ impl Default for Aurelia {
             queued: None,
             last_ms: 0,
             seeking: false,
+            volume: 0,
+            volume_asked: 0,
+            volume_shown: None,
+            volume_nap: None,
             output: false,
             kept: VecDeque::new(),
             uploads: VecDeque::new(),
@@ -804,6 +821,24 @@ impl Aurelia {
         self.show(context);
     }
 
+    /// Takes the volume down once it has been left alone, or looks again when
+    /// it will have been.
+    fn volume_fades(&mut self, context: &mut Context) {
+        let Some(changed) = self.volume_shown else {
+            return;
+        };
+        let left = VOLUME_SHOWN.saturating_sub(changed.elapsed());
+        if left.is_zero() {
+            self.volume_shown = None;
+            if *self.place() == Place::Now {
+                self.show(context);
+            }
+        } else if self.volume_nap.is_none() {
+            let seconds = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(1);
+            self.volume_nap = context.spawn(Task::Sleep { seconds });
+        }
+    }
+
     // ---- The clock ----
 
     fn start_ticking(&mut self, context: &mut Context) {
@@ -820,6 +855,8 @@ impl Aurelia {
     /// Ticks in the background too: the next song starts from here.
     fn ticked(&mut self, context: &mut Context) {
         self.tick = None;
+        // Its own nap may have found no room among the tasks.
+        self.volume_fades(context);
         if self.player.is_none() {
             return;
         }
@@ -1267,7 +1304,7 @@ impl Aurelia {
         if let Some(notice) = &self.notice {
             screen = screen.banner(BannerLevel::Attention, notice.clone());
         } else if let Some(cover) = cover {
-            screen = screen.unframed_picture(cover, 60);
+            screen = screen.unframed_picture(cover, COVER_MM);
         }
         let from = if song.album.is_empty() || song.album == song.name {
             song.artist.clone()
@@ -1275,7 +1312,7 @@ impl Aurelia {
             format!("{} \u{b7} {}", song.artist, song.album)
         };
         let percent = u64::from(position) * 100 / u64::from(song.ms.max(1));
-        screen
+        screen = screen
             .heading(song.name.clone())
             .secondary(from)
             .progress(u8::try_from(percent.min(100)).unwrap_or(100))
@@ -1290,19 +1327,24 @@ impl Aurelia {
             .controls(
                 5,
                 [
-                    (PLAYER_QUIETER, "Quieter", Glyph::VolumeDown),
+                    (QUIETER, "Quieter", Glyph::VolumeDown),
                     (PREVIOUS, "Previous song", Glyph::Previous),
                     (PLAY, label, glyph),
                     (NEXT, "Next song", Glyph::Next),
-                    (PLAYER_LOUDER, "Louder", Glyph::VolumeUp),
+                    (LOUDER, "Louder", Glyph::VolumeUp),
                 ],
             )
             .choices([
                 (LYRICS, "Lyrics"),
                 (QUEUE, "Up next"),
                 (LIKE, if song.liked { "Liked" } else { "Like" }),
-            ])
-            .build()
+            ]);
+        if self.volume_shown.is_some() {
+            screen = screen.notice(PLAY, format!("Volume {}%", self.volume), |notice| {
+                notice.progress(self.volume)
+            });
+        }
+        screen.build()
     }
 
     fn lyrics_screen(&mut self, context: &mut Context) -> Screen {
@@ -1688,6 +1730,7 @@ impl KoboApp for Aurelia {
         }
         context.shelf().list();
         context.device().read_bluetooth();
+        context.device().read_audio();
         self.show(context);
     }
 
@@ -1767,10 +1810,17 @@ impl KoboApp for Aurelia {
                 player.press(context, action_id(PLAYER_OUTPUT));
                 self.open(context, Place::Outputs);
             }
-        } else if action == action_id(PLAYER_QUIETER) || action == action_id(PLAYER_LOUDER) {
-            if let Some(player) = &mut self.player {
-                player.press(context, action);
-            }
+        } else if action == action_id(QUIETER) || action == action_id(LOUDER) {
+            self.volume = if action == action_id(LOUDER) {
+                self.volume.saturating_add(VOLUME_STEP).min(100)
+            } else {
+                self.volume.saturating_sub(VOLUME_STEP)
+            };
+            self.volume_asked += 1;
+            context.device().set_audio_volume(self.volume);
+            self.volume_shown = Some(Instant::now());
+            self.volume_fades(context);
+            self.show(context);
         } else {
             self.pressed(context, action);
         }
@@ -1797,6 +1847,11 @@ impl KoboApp for Aurelia {
     }
 
     fn on_task(&mut self, context: &mut Context, task: TaskId, outcome: TaskOutcome) {
+        if self.volume_nap == Some(task) {
+            self.volume_nap = None;
+            self.volume_fades(context);
+            return;
+        }
         if self.tick == Some(task) {
             self.ticked(context);
             return;
@@ -1889,6 +1944,12 @@ impl KoboApp for Aurelia {
                 self.queued = None;
             }
             return;
+        }
+        if matches!(request, DeviceRequest::SetAudioVolume { .. }) {
+            self.volume_asked = self.volume_asked.saturating_sub(1);
+        }
+        if let (0, DeviceResult::Audio { volume, .. }) = (self.volume_asked, &result) {
+            self.volume = *volume;
         }
         let mut connected = false;
         if let DeviceResult::Bluetooth {
